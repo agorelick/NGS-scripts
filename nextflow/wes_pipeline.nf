@@ -76,7 +76,8 @@ params.germline_resource_tbi = "/n/data1/hms/genetics/naxerova/lab/alex/referenc
 params.panel_of_normals = "/n/data1/hms/genetics/naxerova/lab/alex/reference_data/PoN/1000g_pon.hg38.vcf"
 params.panel_of_normals_idx = "/n/data1/hms/genetics/naxerova/lab/alex/reference_data/PoN/1000g_pon.hg38.vcf.idx"
 params.targets_bed = "/n/data1/hms/genetics/naxerova/lab/alex/reference_data/xgen-exome-hyb-panel/xgen-exome-hyb-panel-v2-targets-hg38.bed"
-params.genome_chunks = "/n/data1/hms/genetics/naxerova/lab/alex/reference_data/xgen-exome-hyb-panel/xgen-exome-hyb-panel-v2-targets-hg38_50Mbchunks.csv"
+// 200 chunks of ~equal target bp (~170 kb each), cut only between targets; replaces the uneven 50Mb windows
+params.genome_chunks = "/n/data1/hms/genetics/naxerova/lab/alex/reference_data/xgen-exome-hyb-panel/xgen-exome-hyb-panel-v2-targets-hg38_200equalchunks.csv"
 
 // ascat/CNAlign params
 params.allelecounter_exe = "/home/alg2264/miniconda3/envs/CNalign/bin/alleleCounter"
@@ -309,11 +310,15 @@ process GATK_APPLYBQSR {
 process GATK_MUTECT2 {
 
     tag "$region"
-    cpus 18
-    memory '32GB'
-    time '24h'  // 2h is usually sufficient
+    // Mutect2 is mostly single-threaded (past runs: TotalCPU ~= elapsed on 18 cores; peak RSS <= 7 GB),
+    // so small jobs on 'short' schedule much faster. Retry with more time/memory on failure.
+    cpus 4
+    memory { 12.GB * task.attempt }
+    time { 4.h * task.attempt }
     executor 'slurm'
-    queue 'medium'
+    queue 'short'
+    errorStrategy 'retry'
+    maxRetries 2
 
     publishDir params.mutect_dir, mode: 'copy'
 
@@ -324,7 +329,6 @@ process GATK_MUTECT2 {
     path all_bam_indices
     val patient                                                     // patient ID
     val normal_sample                                               // SM value for the normal sample
-    path output_dir                                                 // location for output files
     tuple path(polymorphic_sites), path(polymorphic_sites_tbi)      // polymorphic sites
     tuple path(germline_resource), path(germline_resource_tbi)      // germline resource
     tuple path(panel_of_normals), path(panel_of_normals_idx)        // panel of normals
@@ -342,12 +346,12 @@ process GATK_MUTECT2 {
     echo -e "${chr}\t${start}\t${end}" | bedtools intersect -a ${bed_file} -b - > regions_${region}.bed
 
     # run mutect2 for this region
-    conda run -n gatk_4.6.1.0 gatk Mutect2 -R $ref_fasta \
+    conda run -n gatk_4.6.1.0 gatk --java-options "-Xmx${(task.memory.toGiga() * 0.75) as int}g" Mutect2 -R $ref_fasta \
         $bams_line \
         -normal $normal_sample \
         -L regions_${region}.bed \
         --f1r2-tar-gz ${patient}_${region}.f1r2.tar.gz \
-        --native-pair-hmm-threads 16 \
+        --native-pair-hmm-threads ${task.cpus} \
         -O ${patient}_${region}.vcf.gz \
         --germline-resource $germline_resource \
         --panel-of-normals $panel_of_normals \
@@ -362,10 +366,13 @@ process MERGE_REGIONS {
 
     tag "$patient"
     cpus 8
-    memory '32GB'
-    time '30m'
+    // LearnReadOrientationModel over 29 samples ran out of 32 GB (3792, Dec 2026); retry doubles memory
+    memory { 96.GB * task.attempt }
+    time '2h'   // now merges 200 regions
     executor 'slurm'
     queue 'short'
+    errorStrategy 'retry'
+    maxRetries 1
 
     input:
     val patient
@@ -399,7 +406,7 @@ process MERGE_REGIONS {
     conda run -n gatk_4.6.1.0 gatk MergeMutectStats ${stats_line} --output ${patient}_raw.vcf.gz.stats
 
     # learn read orientation bias
-    conda run -n gatk_4.6.1.0 gatk LearnReadOrientationModel ${f1r2_line} --output ${patient}_raw.artifact-prior.tar.gz
+    conda run -n gatk_4.6.1.0 gatk --java-options "-Xmx${(task.memory.toGiga() * 0.85) as int}g" LearnReadOrientationModel ${f1r2_line} --output ${patient}_raw.artifact-prior.tar.gz
 
     """
 }
@@ -790,15 +797,15 @@ workflow {
     preprocessed_bam_index_ch = applybqsr_output.map { it[2] }
 
     // Collect bams/indices
-    all_bams_ch = preprocessed_bam_ch.collect()
-    all_bam_indices_ch = preprocessed_bam_index_ch.collect()
+    all_bams_ch = preprocessed_bam_ch.collect(sort: true)
+    all_bam_indices_ch = preprocessed_bam_index_ch.collect(sort: true)
 
     // =============================
     // variant calling, filtering
     // =============================
 
     // call mutations in multi-sample paired T/N mode
-    mutect_output = GATK_MUTECT2(genome_chunk_ch, params.targets_bed, all_bams_ch, all_bam_indices_ch, params.patient, params.normal_sample, params.mutect_dir, polymorphic_sites_files, germline_resource_files, panel_of_normals_files, ref_files)
+    mutect_output = GATK_MUTECT2(genome_chunk_ch, params.targets_bed, all_bams_ch, all_bam_indices_ch, params.patient, params.normal_sample, polymorphic_sites_files, germline_resource_files, panel_of_normals_files, ref_files)
 
     // Extracting each element into separate channels
     region_ch = mutect_output.map { it[0] }
@@ -809,10 +816,10 @@ workflow {
     region_f1r2_ch = mutect_output.map { it[5] }
 
     // collect the bam files so that we can do multi-sample variant calling
-    all_vcf_ch = region_vcf_ch.collect()
-    all_vcf_tbi_ch = region_vcf_tbi_ch.collect()
-    all_stats_ch = region_stats_ch.collect()
-    all_f1r2_ch = region_f1r2_ch.collect()
+    all_vcf_ch = region_vcf_ch.collect(sort: true)
+    all_vcf_tbi_ch = region_vcf_tbi_ch.collect(sort: true)
+    all_stats_ch = region_stats_ch.collect(sort: true)
+    all_f1r2_ch = region_f1r2_ch.collect(sort: true)
 
     // merge results from mutect for each genomic chunk into a single file
     mergeregions_output = MERGE_REGIONS(params.patient, all_vcf_ch, all_vcf_tbi_ch, all_stats_ch, all_f1r2_ch)
@@ -835,8 +842,8 @@ workflow {
     mtsample_ch = slice_mtdna_output.map { it[0] }
     mtbam_ch = slice_mtdna_output.map { it[1] }
     mtbam_index_ch = slice_mtdna_output.map { it[2] }
-    all_mtbam_ch = mtbam_ch.collect()
-    all_mtbam_index_ch = mtbam_index_ch.collect()
+    all_mtbam_ch = mtbam_ch.collect(sort: true)
+    all_mtbam_index_ch = mtbam_index_ch.collect(sort: true)
 
     // 1: Separate tumor and normal
     tumor_input_ch = applybqsr_output.filter { sample, bam, bai -> sample != params.normal_sample }
@@ -847,7 +854,7 @@ workflow {
 
     // run for each tuple (which is a combination of one tumor and the same repeated normal)
     prep_data_output = PREP_CNA_DATA(prep_input_ch, params.patient, params.sex, params.build, params.targets_bed, params.allelecounter_exe, params.alleles_prefix, params.loci_prefix)
-    all_allelecounter_files_ch = prep_data_output.collect()
+    all_allelecounter_files_ch = prep_data_output.collect(sort: true)
     cnalign_output = GET_CNALIGN_OBJ(all_allelecounter_files_ch, params.normal_sample, params.patient, params.sex, params.build, params.gccontentfile, params.replictimingfile)
 
     // run SNP-pileup
